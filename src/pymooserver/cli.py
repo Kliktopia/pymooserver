@@ -44,6 +44,22 @@ from .moo12 import (
 from mooapi import MooServer, ServerConfig
 from mooapi.app import MooApplication
 from mooapi.moodplay import MooDPlayApplication
+from mooapi.tankwars import (
+    DEFAULT_MAX_SERVERS as TANKWARS_DEFAULT_MAX_SERVERS,
+    DEFAULT_MOTD as TANKWARS_DEFAULT_MOTD,
+    DEFAULT_STALE_AFTER as TANKWARS_DEFAULT_STALE_AFTER,
+    DEFAULT_VERSIONS as TANKWARS_DEFAULT_VERSIONS,
+    ServerRegistry as TankWarsServerRegistry,
+    TankWarsMasterApplication,
+    tankwars_master_config,
+)
+from mooapi.tankwars_relay import (
+    DEFAULT_SLOT_BASE as TANKWARS_RELAY_SLOT_BASE,
+    DEFAULT_SLOT_COUNT as TANKWARS_RELAY_SLOT_COUNT,
+    MAX_SLOTS as TANKWARS_RELAY_MAX_SLOTS,
+    RelaySettings as TankWarsRelaySettings,
+    TankWarsRelay,
+)
 
 DEFAULT_MOO12_PORTS = (1200,)
 DEFAULT_MOOAPI_PORTS = (1203, 3205)
@@ -68,6 +84,21 @@ def _unique_ports(values, defaults):
             out.append(value)
             seen.add(value)
     return out
+
+
+def _port_range(text):
+    """argparse type for ``FIRST-LAST`` TCP ports (the Tank Wars relay's slots)."""
+    first, sep, last = str(text).partition('-')
+    try:
+        lo = int(first)
+        hi = int(last) if sep else lo
+    except ValueError:
+        raise argparse.ArgumentTypeError('expected FIRST-LAST, e.g. 1206-1269') from None
+    if not (1 <= lo <= hi <= 65535):
+        raise argparse.ArgumentTypeError('ports must satisfy 1 <= FIRST <= LAST <= 65535')
+    if hi - lo + 1 > TANKWARS_RELAY_MAX_SLOTS:
+        raise argparse.ArgumentTypeError('at most %d slots' % TANKWARS_RELAY_MAX_SLOTS)
+    return lo, hi
 
 
 def _realm_ini_dir(root, port, shared=False):
@@ -262,6 +293,30 @@ class _MooDPlayStatusApplication(MooDPlayApplication):
 
     async def on_leave(self, client, session):
         await super().on_leave(client, session)
+        self._changed()
+
+    def on_rename(self, client):
+        self._changed()
+
+    def on_disconnect(self, client):
+        super().on_disconnect(client)
+        self._changed()
+
+
+class _TankWarsStatusApplication(TankWarsMasterApplication):
+    """Tank Wars Online master realm plus status reporting."""
+
+    def __init__(self, reporter, registry, **kwargs):
+        super().__init__(registry, **kwargs)
+        self.reporter = reporter
+
+    def _changed(self):
+        self.reporter.changed()
+
+    def on_connect(self, client):
+        self._changed()
+
+    def on_hello(self, client):
         self._changed()
 
     def on_rename(self, client):
@@ -560,14 +615,17 @@ async def run_unified(args: argparse.Namespace) -> None:
 
     moo12_ports = _unique_ports(args.moo12_ports, DEFAULT_MOO12_PORTS)
     mooapi_ports = _unique_ports(args.mooapi_ports, DEFAULT_MOOAPI_PORTS)
+    tankwars_ports = _unique_ports(args.tankwars_master_ports, ())
 
     LOG.info(
         'server configuration host=%s legacy_tcp=%s mooapi_tcp=%s mooapi_udp=%s mooapi_dialect=%s moodplay=%s '
+        'tankwars_master_tcp=%s '
         'ini_root=%s shared_ini=%s status=%s backups=%s legacy_limits=%s/%s '
         'legacy_timeouts=unsigned:%ss write:%ss legacy_ini_limits=files:%s keys:%s bytes:%s watchdog=%ss/%ss',
         args.host, moo12_ports, mooapi_ports,
         'disabled' if args.no_mooapi_udp else [p + 1 for p in mooapi_ports],
-        args.mooapi_dialect, 'disabled' if args.no_moodplay else 'enabled', args.ini_root, args.shared_ini, not args.no_status, not args.no_backups,
+        args.mooapi_dialect, 'disabled' if args.no_moodplay else 'enabled',
+        tankwars_ports or 'disabled', args.ini_root, args.shared_ini, not args.no_status, not args.no_backups,
         args.legacy_max_connections or 'off', args.legacy_max_connections_per_ip or 'off',
         args.legacy_unsigned_timeout, args.legacy_write_timeout,
         args.legacy_ini_max_files or 'off', args.legacy_ini_max_keys_per_file or 'off',
@@ -581,6 +639,40 @@ async def run_unified(args: argparse.Namespace) -> None:
             'TCP port(s) assigned to both MOO1/2 and MooAPI: %s'
             % ', '.join(str(p) for p in overlap)
         )
+    overlap = sorted(set(tankwars_ports) & (set(moo12_ports) | set(mooapi_ports)))
+    if overlap:
+        raise ValueError(
+            'TCP port(s) assigned to both the Tank Wars master and another realm: %s'
+            % ', '.join(str(p) for p in overlap)
+        )
+    relay_settings = None
+    if args.tankwars_relay_port is not None:
+        if not tankwars_ports:
+            raise ValueError('--tankwars-relay-port needs --tankwars-master-port: the master lists relayed games')
+        slot_lo, slot_hi = args.tankwars_relay_slots
+        relay_settings = TankWarsRelaySettings(
+            control_port=args.tankwars_relay_port,
+            slot_base=slot_lo,
+            slot_count=slot_hi - slot_lo + 1,
+            max_players_per_slot=args.tankwars_relay_max_players,
+            slot_byte_rate=args.tankwars_relay_byte_rate,
+            unlisted_grace=args.tankwars_relay_unlisted_grace,
+            primary_port=args.tankwars_relay_primary_port,
+            public_address=args.tankwars_relay_public_address or '',
+            primary_cooldown=args.tankwars_relay_primary_cooldown,
+            probe_interval=args.tankwars_relay_probe_interval,
+        )
+        relay_settings.validate()
+        relay_ports = {args.tankwars_relay_port, *range(slot_lo, slot_hi + 1)}
+        if args.tankwars_relay_primary_port:
+            relay_ports.add(args.tankwars_relay_primary_port)
+        used = set(moo12_ports) | set(mooapi_ports) | set(tankwars_ports)
+        overlap = sorted(relay_ports & used)
+        if overlap:
+            raise ValueError(
+                'TCP port(s) assigned to both the Tank Wars relay and another realm: %s'
+                % ', '.join(str(p) for p in overlap)
+            )
 
     if not args.no_mooapi_udp:
         for port in mooapi_ports:
@@ -598,6 +690,8 @@ async def run_unified(args: argparse.Namespace) -> None:
     # does not cancel sibling tasks when one fails, so explicit ownership here is
     # important when run_unified() is embedded in an already-running event loop.
     tasks = []
+    relay = None
+    tankwars_registries = []
     status_reporter = _StateStatusReporter(legacy_realms, mooapi_realms, enabled=not args.no_status)
     current_task = asyncio.current_task()
     if current_task is None:  # pragma: no cover - asyncio always supplies this here
@@ -675,6 +769,62 @@ async def run_unified(args: argparse.Namespace) -> None:
                 ini_dir,
             )
 
+        if relay_settings is not None:
+            # Started before the masters so their lists can name relay slots.
+            relay = TankWarsRelay(relay_settings, host=args.host)
+            await relay.start()
+            first_slot, last_slot = relay.slot_ports
+            LOG.info(
+                'Tank Wars hosting relay: control TCP %d, %d slot(s) on TCP %d-%d, '
+                'up to %d players per slot listening on %s',
+                relay.control_port, relay_settings.slot_count, first_slot, last_slot,
+                relay_settings.max_players_per_slot, args.host,
+            )
+            if relay.primary_port is not None:
+                LOG.info(
+                    'Tank Wars hosting relay: the oldest relayed game is also on TCP %d and listed as %s, '
+                    'for players without MooRedirect',
+                    relay.primary_port, relay_settings.public_address,
+                )
+
+        for port in tankwars_ports:
+            # A directory realm: its own small limits, no profiles, no UDP, and
+            # no sessions (see mooapi.tankwars). Listed with the MooAPI realms so
+            # status, the watchdog and shutdown cover it; never backed up.
+            config = tankwars_master_config(
+                motd=args.tankwars_motd.encode('latin-1', errors='replace'),
+                identification_timeout=args.identification_timeout,
+            )
+            versions = (
+                tuple(v.encode('latin-1', errors='replace') for v in args.tankwars_accept_version)
+                if args.tankwars_accept_version
+                else TANKWARS_DEFAULT_VERSIONS
+            )
+            registry = TankWarsServerRegistry(
+                stale_after=args.tankwars_stale_after,
+                max_servers=args.tankwars_max_servers,
+                address_for=relay.listed_address if relay is not None else None,
+            )
+            tankwars_registries.append(registry)
+            app = _TankWarsStatusApplication(
+                status_reporter,
+                registry,
+                versions=versions,
+            )
+            runtime = MooServer(app=app, config=config, host=args.host, port=port, enable_udp=False)
+            await runtime.start()
+            mooapi_servers.append(runtime)
+            mooapi_realms.append((port, runtime))
+            LOG.info(
+                'Tank Wars Online master realm TCP %d listening on %s; accepts %s; lists up to %d games',
+                port, args.host, ', '.join(v.decode('latin-1') for v in versions),
+                args.tankwars_max_servers,
+            )
+
+        if relay is not None:
+            # A relay slot must stay backed by a listed game (see --tankwars-relay-unlisted-grace).
+            relay.has_game = lambda ip: any(r.has_listing(ip) for r in tankwars_registries)
+
         status_reporter.log_initial()
 
         tasks = [
@@ -685,6 +835,8 @@ async def run_unified(args: argparse.Namespace) -> None:
             asyncio.create_task(s.serve_forever(), name='mooapi-listener-%d' % port)
             for port, s in mooapi_realms
         )
+        if relay is not None:
+            tasks.append(asyncio.create_task(relay.serve_forever(), name='tankwars-relay'))
         if args.watchdog_interval > 0:
             tasks.append(asyncio.create_task(
                 _event_loop_watchdog(
@@ -745,6 +897,8 @@ async def run_unified(args: argparse.Namespace) -> None:
                 *(server.close() for server in mooapi_servers),
                 return_exceptions=True,
             )
+        if relay is not None:
+            await relay.close()
         trace.close()
         restore_sigterm()
         loop.set_exception_handler(previous_exception_handler)
@@ -800,6 +954,118 @@ def build_unified_parser() -> argparse.ArgumentParser:
             'MooAPI dialect for all MooAPI realms: auto, A, or B. '
             'Auto starts in A and switches a connection to B only after an accepted '
             'B-only UDP packet (default: auto)'
+        ),
+    )
+    parser.add_argument(
+        '--tankwars-master-port',
+        dest='tankwars_master_ports',
+        action='append',
+        type=int,
+        metavar='PORT',
+        help=(
+            'run the Tank Wars Online master server (game list) on this TCP port; '
+            'the game expects 5658. Off unless given'
+        ),
+    )
+    parser.add_argument(
+        '--tankwars-motd',
+        default=TANKWARS_DEFAULT_MOTD,
+        help='Tank Wars master MOTD, shown above the game list (default: %s)' % TANKWARS_DEFAULT_MOTD,
+    )
+    parser.add_argument(
+        '--tankwars-accept-version',
+        action='append',
+        metavar='TEXT',
+        help='client version text the Tank Wars master accepts; repeatable (default: 4.96;BETA)',
+    )
+    parser.add_argument(
+        '--tankwars-stale-after',
+        type=float,
+        default=TANKWARS_DEFAULT_STALE_AFTER,
+        help='seconds before a silent Tank Wars game drops off the list (default: 100)',
+    )
+    parser.add_argument(
+        '--tankwars-max-servers',
+        type=int,
+        default=TANKWARS_DEFAULT_MAX_SERVERS,
+        help='most Tank Wars games listed at once (default: 64)',
+    )
+    parser.add_argument(
+        '--tankwars-relay-port',
+        type=int,
+        metavar='PORT',
+        help=(
+            'run the Tank Wars hosting relay\'s control port here (5659 in the design), so '
+            'players host without port forwarding; needs --tankwars-master-port. Off unless given'
+        ),
+    )
+    parser.add_argument(
+        '--tankwars-relay-slots',
+        type=_port_range,
+        default=(TANKWARS_RELAY_SLOT_BASE, TANKWARS_RELAY_SLOT_BASE + TANKWARS_RELAY_SLOT_COUNT - 1),
+        metavar='FIRST-LAST',
+        help=(
+            'public TCP ports of the relay\'s slots, one hosted game each; slot N is listed as '
+            '198.19.0.N and must match MooRedirect\'s rules (default: %d-%d)'
+            % (TANKWARS_RELAY_SLOT_BASE, TANKWARS_RELAY_SLOT_BASE + TANKWARS_RELAY_SLOT_COUNT - 1)
+        ),
+    )
+    parser.add_argument(
+        '--tankwars-relay-max-players',
+        type=int,
+        default=16,
+        help='most players connected through one relay slot (default: 16)',
+    )
+    parser.add_argument(
+        '--tankwars-relay-byte-rate',
+        type=float,
+        default=256 * 1024.0,
+        help='bytes per second one relay slot may carry, both directions together; 0 = no limit (default: 262144)',
+    )
+    parser.add_argument(
+        '--tankwars-relay-primary-port',
+        type=int,
+        metavar='PORT',
+        help=(
+            'also serve one relayed game (the oldest) on this TCP port and list it by '
+            '--tankwars-relay-public-address, so players without MooRedirect can join it; use the '
+            'game\'s default JoinPort, 1205. Off unless given'
+        ),
+    )
+    parser.add_argument(
+        '--tankwars-relay-public-address',
+        metavar='IPV4',
+        help='this server\'s public IPv4 address, listed for the primary relayed game (needed with --tankwars-relay-primary-port)',
+    )
+    parser.add_argument(
+        '--tankwars-relay-primary-cooldown',
+        type=float,
+        default=30.0,
+        metavar='SECONDS',
+        help=(
+            'after the primary relayed game ends, wait this long before another becomes primary, so a '
+            'player clicking an old list is refused rather than put into a different game (default: 30)'
+        ),
+    )
+    parser.add_argument(
+        '--tankwars-relay-unlisted-grace',
+        type=float,
+        default=120.0,
+        metavar='SECONDS',
+        help=(
+            'close a relay slot whose address has had no game listed on the master for this '
+            'long, so slots cannot be held without hosting; 0 = never (default: 120)'
+        ),
+    )
+    parser.add_argument(
+        '--tankwars-relay-probe-interval',
+        type=float,
+        default=300.0,
+        metavar='SECONDS',
+        help=(
+            'probe each relay slot\'s host directly (its own address, on the port it hosts on) when the '
+            'slot opens and this often after; a host that answers as a Moo server is port-forwarded, so '
+            'the master lists its own address and players skip the relay; 0 = never probe (default: 300)'
         ),
     )
     parser.add_argument(
@@ -972,6 +1238,32 @@ def main() -> int:
         parser.error('--watchdog-interval must be 0 or greater')
     if args.watchdog_warn_after <= 0:
         parser.error('--watchdog-warn-after must be greater than 0')
+    if args.tankwars_stale_after <= 0:
+        parser.error('--tankwars-stale-after must be greater than 0')
+    if args.tankwars_max_servers < 1:
+        parser.error('--tankwars-max-servers must be at least 1')
+    if args.tankwars_relay_port is not None:
+        if not args.tankwars_master_ports:
+            parser.error('--tankwars-relay-port needs --tankwars-master-port')
+        if not 1 <= args.tankwars_relay_port <= 65535:
+            parser.error('--tankwars-relay-port must be a TCP port')
+    if args.tankwars_relay_max_players < 1:
+        parser.error('--tankwars-relay-max-players must be at least 1')
+    if args.tankwars_relay_byte_rate < 0:
+        parser.error('--tankwars-relay-byte-rate must be 0 or greater')
+    if args.tankwars_relay_unlisted_grace < 0:
+        parser.error('--tankwars-relay-unlisted-grace must be 0 or greater')
+    if args.tankwars_relay_probe_interval < 0:
+        parser.error('--tankwars-relay-probe-interval must be 0 or greater')
+    if args.tankwars_relay_primary_port is not None:
+        if args.tankwars_relay_port is None:
+            parser.error('--tankwars-relay-primary-port needs --tankwars-relay-port')
+        if not 1 <= args.tankwars_relay_primary_port <= 65535:
+            parser.error('--tankwars-relay-primary-port must be a TCP port')
+        if not args.tankwars_relay_public_address:
+            parser.error('--tankwars-relay-primary-port needs --tankwars-relay-public-address')
+    if args.tankwars_relay_primary_cooldown < 0:
+        parser.error('--tankwars-relay-primary-cooldown must be 0 or greater')
     _configure_logging(args)
     LOG.info(
         'server process start pid=%d python=%s platform=%s',
