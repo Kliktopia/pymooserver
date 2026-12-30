@@ -17,6 +17,10 @@ the network and protocol behavior remains unchanged.
 | MooAPI Blast | UDP | 1204 |
 | MooAPI | TCP | 3205 |
 | MooAPI Blast | UDP | 3206 |
+| Tank Wars Online master (off unless `--tankwars-master-port`) | TCP | 5658 |
+| Tank Wars hosting relay control (off unless `--tankwars-relay-port`) | TCP | 5659 |
+| Tank Wars hosting relay slots (with the relay) | TCP | 1206-1269 |
+| Tank Wars relay primary game (off unless `--tankwars-relay-primary-port`) | TCP | 1205 |
 
 ## Requirements
 
@@ -101,6 +105,7 @@ logging normal message payloads or INI values.
 - [`docs/MOOAPI_PROTOCOL.md`](docs/MOOAPI_PROTOCOL.md) describes MooAPI TCP, UDP/Blast, Dialects A/B, and MooGame application-level payloads.
 - [`docs/MOOAPI_IMPLEMENTATION.md`](docs/MOOAPI_IMPLEMENTATION.md) maps the MooAPI protocol onto the codec, state machine, transports, and profile service.
 - [`docs/MOODPLAY_PROTOCOL.md`](docs/MOODPLAY_PROTOCOL.md) specifies the optional DPSC mooDPlay control layer carried over a normal MooAPI connection.
+- [`docs/TANKWARS_MASTER.md`](docs/TANKWARS_MASTER.md) describes the optional Tank Wars Online master server realm: how to run it, its protocol, and how it differs from the Jamagic original.
 
 Each protocol guide stands on its own. The corresponding implementation guide builds on that protocol guide and may also point to shared launcher behavior.
 
@@ -118,6 +123,9 @@ src/
     hub.py           protocol state machine
     server.py        application-facing server API
     moodplay.py      optional DPSC mooDPlay application layer
+    tankwars.py      optional Tank Wars Online master server (game list)
+    tankwars_relay.py        optional Tank Wars hosting relay (host without port forwarding)
+    tankwars_relay_agent.py  the relay's host side, as a separate process
 ```
 
 `mooapi` remains a top-level package so the implementation keeps the same imports
@@ -132,7 +140,7 @@ python -m pytest
 The included tests cover imports, profile filename normalization and injection
 protection, MOO1/MOO2 transport regressions, command-line/runtime defaults, MooAPI
 stream/Hello/master/rate-limit behavior, UDP dialect handling, and mooDPlay
-claim/list/auth/kick/migration flows. CI runs the suite on Windows and Ubuntu.
+claim/list/auth/kick/migration flows, and the Tank Wars Online master realm. CI runs the suite on Windows and Ubuntu.
 
 
 For MooAPI deployments that need a fixed UDP generation, select it explicitly:
@@ -172,3 +180,18 @@ so rejected password/full/namespace joins do not briefly expose session membersh
 mooDPlay controls are TCP-only; native UDP/Blast behavior remains available on other
 subchannels. Use `--no-moodplay` to disable the enhancement. See
 [`docs/MOODPLAY_PROTOCOL.md`](docs/MOODPLAY_PROTOCOL.md) for the DPSC framing and opcodes.
+
+
+## Tank Wars Online master server
+
+`pymooserver --tankwars-master-port 5658` also runs a replacement for the Tank
+Wars Online 4.96 BETA master server, the list of player-hosted games, on its own
+hardened MooAPI realm (TCP only, no profiles, no sessions, small limits). It
+replaces Kliktopia's Jamagic master and needs no change to the game. Off unless
+the port is given. See [`docs/TANKWARS_MASTER.md`](docs/TANKWARS_MASTER.md).
+
+`--tankwars-relay-port 5659` adds a hosting relay: a player's game hosts through
+an outgoing connection to it, so nobody forwards a port, and the master lists
+relayed games at placeholder addresses that MooRedirect sends to the relay.
+The relay side is built; MooRedirect's side is not yet. See
+[`docs/TANKWARS_RELAY.md`](docs/TANKWARS_RELAY.md).

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Added an optional Tank Wars Online 4.96 BETA master server realm (`--tankwars-master-port`, `mooapi.tankwars`), replacing Kliktopia's Jamagic master: version check, game list and game registration, as the game sends and reads them. Hardened beyond the original: registrations validated, passwords masked in the list, map paths cut to file names, hosts unlisted when they disconnect, per-connection rate limits, joins refused, no profiles, no UDP, small transport limits. See `docs/TANKWARS_MASTER.md`.
+- Tank Wars master: a game whose password holds `;` or is longer than 64 characters is listed (password masked) instead of refused, and a game with no password is listed with `" "`, the game's own "no password", so the list shows no `P` marker for it.
+- Added an optional Tank Wars hosting relay (`--tankwars-relay-port`, `--tankwars-relay-slots`, `mooapi.tankwars_relay`) so players host without forwarding a port: a host agent holds an outgoing control connection and gets a slot, players reach the slot's public port, and the master lists relayed games at `198.19.0.<slot>`. Only Moo servers are tunnelled (the host side must greet like one), a slot whose address has no game listed on the master for `--tankwars-relay-unlisted-grace` seconds (120) is closed, one slot per address, per-slot player and byte limits, tokens on data connections. `mooapi.tankwars_relay_agent` is the host side as a separate process. MooRedirect's side is still to come. See `docs/TANKWARS_RELAY.md`.
+- Tank Wars relay: `--tankwars-relay-primary-port 1205` with `--tankwars-relay-public-address` makes the oldest relayed game joinable without MooRedirect: the relay also serves it on the game's default JoinPort and the master lists it by the public address. After it ends, no game is primary for `--tankwars-relay-primary-cooldown` seconds (30), so an old list's click is refused rather than misrouted.
+- Tank Wars relay: port-forwarded hosts skip the relay. Each slot's host is probed directly (its public address, on the port it hosts on) when the slot opens and every `--tankwars-relay-probe-interval` seconds (300; `0` = off); while a Moo server answers there, the master lists the host's own address, so players connect straight to it, and the slot waits as a standby. A direct host is never the primary game. Private and loopback addresses are never probed.
+
 ## 0.1.3
 
 - Fixed MOO1/MOO2 initial protocol identification so valid first records larger than the ambiguity buffer are accepted, and leading blank records no longer cause misclassification.
